@@ -134,12 +134,6 @@ class ManualEntryRequest(BaseModel):
     class Config:
         populate_by_name = True        
 
-class CreateUserRequest(BaseModel):
-    tenantSchema: str
-    fullName: str
-    email: str
-    role: str = "employee"  # 'admin' یا 'employee'
-    includeInReports: bool = True
 
 class AssignProjectRequest(BaseModel):
     tenantSchema: str
@@ -150,6 +144,7 @@ class CompanyRegistrationRequest(BaseModel):
     companyName: str = Field(..., alias="companyName")
     adminName: str = Field(..., alias="adminName")
     adminEmail: str = Field(..., alias="adminEmail")
+    password: str = Field(..., alias="password")
 
     class Config:
         populate_by_name = True
@@ -440,55 +435,73 @@ def calculate_break_minutes(breaks: List[BreakItem], total_break_duration: Optio
 @app.post("/auth/activate", response_model=None)
 def activate_token(payload: ActivationPayload, db: Session = Depends(get_db)):
     try:
-        # ۱. اصلاح کوئری برای استخراج صحیحِ user_id اصلی (cu.user_id به جای t.company_user_id)
+        # بررسی ایمیل تکراری قبل از فعال‌سازی
+        existing_email = db.execute(
+            text("SELECT id FROM timetracker.users WHERE email = :email"),
+            {"email": payload.email.strip().lower()}
+        ).fetchone()
+        if existing_email:
+            raise HTTPException(status_code=400, detail="This email address is already registered.")
+
+        # ۱. استخراج user_id و company_id از روی توکن معتبر
         token_row = db.execute(text("""
-            SELECT cu.user_id, cu.company_id 
+            SELECT cu.user_id, cu.company_id, cu.role 
             FROM timetracker.activation_tokens t
             JOIN timetracker.company_users cu ON t.company_user_id = cu.id
             JOIN timetracker.companies c ON cu.company_id = c.id
             WHERE t.token = :token AND t.expires_at > NOW() AND t.used_at IS NULL
-        """), {"token": payload.token}).fetchone()
+        """), {"token": payload.token.strip()}).fetchone()
 
         if not token_row:
             raise HTTPException(status_code=400, detail="Invalid or expired activation token.")
 
-        user_id = token_row[0]  # این حالا دقیقاً شناسه‌ی واقعی کاربر در جدول users است
+        user_id = token_row[0]
         comp_id = token_row[1]
-        
+        user_role = token_row[2] or "employee"
         schema_name = f"tenant_{str(comp_id).replace('-', '_')}"
 
         # هش کردن پسورد با bcrypt
         password_hash = bcrypt.hashpw(payload.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+        clean_email = payload.email.strip().lower()
 
-        # ۲. به‌روزرسانی جدول مرکزی users با شناسه صحیح
+        # ۲. به‌روزرسانی جدول مرکزی users
         db.execute(text("""
             UPDATE timetracker.users 
             SET email = :email, password_hash = :password_hash 
             WHERE id = :user_id
-        """), {"email": payload.email, "password_hash": password_hash, "user_id": str(user_id)})
+        """), {"email": clean_email, "password_hash": password_hash, "user_id": str(user_id)})
 
         # ۳. به‌روزرسانی جدول اسکیمای اختصاصی شرکت
         db.execute(text(f"""
             UPDATE {schema_name}.users 
             SET email = :email, password_hash = :password_hash 
             WHERE id = :user_id
-        """), {"email": payload.email, "password_hash": password_hash, "user_id": str(user_id)})
+        """), {"email": clean_email, "password_hash": password_hash, "user_id": str(user_id)})
 
         # ۴. علامت‌زدن توکن به عنوان استفاده‌شده
         db.execute(text("""
             UPDATE timetracker.activation_tokens 
             SET used_at = NOW() 
             WHERE token = :token
-        """), {"token": payload.token})
+        """), {"token": payload.token.strip()})
 
         db.commit()
-        return {"status": "success", "message": "Account activated successfully. You can now log in."}
+        return {
+            "status": "success",
+            "message": "Account activated successfully.",
+            "userId": str(user_id),
+            "tenantSchema": schema_name,
+            "role": user_role
+        }
 
+    except HTTPException as he:
+        db.rollback()
+        raise he
     except Exception as e:
         db.rollback()
         print(f"ERROR IN activate_token: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
-            
+                
 @app.post("/time-entries/sync")
 def sync_time_entries(payload: SyncPayload, db: Session = Depends(get_db)):
     schema = payload.tenantSchema
@@ -528,7 +541,7 @@ def sync_time_entries(payload: SyncPayload, db: Session = Depends(get_db)):
                 )
 
             project_exists = db.execute(
-                text(f"SELECT 1 FROM   WHERE id = :project_id"),
+                text(f"SELECT 1 FROM {schema}.projects WHERE id = :project_id"),
                 {"project_id": str(uuid_obj)}
             ).fetchone()
 
@@ -624,28 +637,6 @@ def get_clients_and_projects(tenantSchema: str, db: Session = Depends(get_db)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch data: {str(e)}")
 
-
-@app.post("/clients/create")
-def create_client(data: ClientCreate, db: Session = Depends(get_db)):
-    try:
-        client_id = str(uuid.uuid4())
-        query = text(f"""
-            INSERT INTO {data.tenantSchema}.clients (id, name, email, phone, address, tax_id)
-            VALUES (:id, :name, :email, :phone, :address, :tax_id)
-        """)
-        db.execute(query, {
-            "id": client_id,
-            "name": data.name.strip(),
-            "email": data.email,
-            "phone": data.phone,
-            "address": data.address,
-            "tax_id": data.taxId
-        })
-        db.commit()
-        return {"status": "success", "clientId": client_id, "message": "Client created successfully"}
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to create client: {str(e)}")
 
 
 @app.post("/projects/create")
@@ -1276,9 +1267,17 @@ def create_employee_token(company_id: str, employee_name: str, role: str = "empl
 @app.post("/auth/register-company")
 def register_company(payload: CompanyRegistrationRequest, db: Session = Depends(get_db)):
     try:
+        # بررسی اینکه ایمیل قبلاً در سیستم ثبت نشده باشد
+        existing_user = db.execute(text("SELECT id FROM timetracker.users WHERE email = :email"), {"email": payload.adminEmail}).fetchone()
+        if existing_user:
+            raise HTTPException(status_code=400, detail="This email address is already registered.")
+
         company_id = uuid.uuid4()
         admin_user_id = uuid.uuid4()
         schema_name = f"tenant_{str(company_id).replace('-', '_')}"
+
+        # هش کردن رمز عبور ادمین با bcrypt
+        password_hash = bcrypt.hashpw(payload.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
 
         # ۱. درج شرکت در جدول مرکزی companies
         db.execute(text("""
@@ -1286,11 +1285,16 @@ def register_company(payload: CompanyRegistrationRequest, db: Session = Depends(
             VALUES (:id, :name)
         """), {"id": company_id, "name": payload.companyName})
 
-        # ۲. درج ادمین در جدول مرکزی users
+        # ۲. درج ادمین در جدول مرکزی users همراه با ایمیل و رمز عبور
         db.execute(text("""
-            INSERT INTO timetracker.users (id, display_name, role)
-            VALUES (:id, :display_name, 'admin')
-        """), {"id": admin_user_id, "display_name": payload.adminName})
+            INSERT INTO timetracker.users (id, display_name, email, password_hash, role, is_active)
+            VALUES (:id, :display_name, :email, :password_hash, 'admin', true)
+        """), {
+            "id": admin_user_id,
+            "display_name": payload.adminName,
+            "email": payload.adminEmail,
+            "password_hash": password_hash
+        })
 
         # ۳. اتصال ادمین به شرکت در جدول company_users
         db.execute(text("""
@@ -1307,13 +1311,14 @@ def register_company(payload: CompanyRegistrationRequest, db: Session = Depends(
 
         # ۵. درج ادمین در جدول usersِ اسکیمای تننت
         db.execute(text(f"""
-            INSERT INTO {schema_name}.users (id, full_name, email, role)
-            VALUES (:id, :full_name, :email, 'admin')
+            INSERT INTO {schema_name}.users (id, full_name, email, password_hash, role, is_active)
+            VALUES (:id, :full_name, :email, :password_hash, 'admin', true)
             ON CONFLICT (email) DO NOTHING
         """), {
             "id": str(admin_user_id),
             "full_name": payload.adminName,
-            "email": payload.adminEmail
+            "email": payload.adminEmail,
+            "password_hash": password_hash
         })
 
         db.commit()
@@ -1327,11 +1332,14 @@ def register_company(payload: CompanyRegistrationRequest, db: Session = Depends(
             "message": "Company and Admin registered successfully."
         }
 
+    except HTTPException as he:
+        db.rollback()
+        raise he
     except Exception as e:
         db.rollback()
         print(f"ERROR IN register_company: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))    
-
+        raise HTTPException(status_code=500, detail=str(e))
+    
 
 @app.post("/auth/login", response_model=None)
 def login(payload: LoginPayload, db: Session = Depends(get_db)):
