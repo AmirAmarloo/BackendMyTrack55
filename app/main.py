@@ -100,22 +100,6 @@ class ProjectCreate(BaseModel):
         extra = "ignore"
 
 
-class ManualEntryRequest(BaseModel):
-    tenantSchema: str = Field(..., alias="tenantSchema")
-    userId: str = Field(..., alias="userId")
-    projectId: str = Field(..., alias="projectId")
-    projectName: str = Field(..., alias="projectName")
-    clientName: Optional[str] = Field(None, alias="clientName")
-    startTime: int = Field(..., alias="startTime")
-    endTime: int = Field(..., alias="endTime")
-    duration: int = Field(..., alias="duration")
-    note: str = Field(..., alias="note") # علت فراموشی یا ثبت دستی
-    isAdminAction: Optional[bool] = Field(False, alias="isAdminAction")
-
-    class Config:
-        populate_by_name = True
-
-
 
 class ManualEntryRequest(BaseModel):
     tenantSchema: str = Field(..., alias="tenantSchema")
@@ -511,8 +495,8 @@ def sync_time_entries(payload: SyncPayload, db: Session = Depends(get_db)):
 
         insert_entry_sql = text(f"""
             INSERT INTO {schema}.time_entries 
-            (id, user_id, project_id, project_name, client_name, start_time, end_time, duration, note, synced_at)
-            VALUES (:id, :user_id, :project_id, :project_name, :client_name, :start_time, :end_time, :duration, :note, NOW())
+            (id, user_id, project_id, project_name, client_name, start_time, end_time, duration, note, approval_status, synced_at)
+            VALUES (:id, :user_id, :project_id, :project_name, :client_name, :start_time, :end_time, :note, 'pending', :NOW())
             ON CONFLICT (id) DO UPDATE 
             SET end_time = EXCLUDED.end_time, 
                 duration = EXCLUDED.duration,
@@ -849,15 +833,15 @@ def create_manual_entry(payload: ManualEntryRequest, db: Session = Depends(get_d
         break_mins = calculate_break_minutes(payload.breaks, payload.totalBreakDuration)
         validate_arbzg_rules(payload.duration, break_mins)
         
-        print(f"🔹 Inserting manual entry: {entry_id} for user {payload.userId} in schema {schema}")
-        print(f"🔹 Start Time: {payload.startTime}, End Time: {payload.endTime}, Duration: {payload.duration}, Break Minutes: {break_mins}")
-        print(f"🔹 Approval Status: {approval_status}, Project: {payload.projectName}, Client: {payload.clientName}")
+        #print(f"🔹 Inserting manual entry: {entry_id} for user {payload.userId} in schema {schema}")
+        #print(f"🔹 Start Time: {payload.startTime}, End Time: {payload.endTime}, Duration: {payload.duration}, Break Minutes: {break_mins}")
+        #print(f"🔹 Approval Status: {approval_status}, Project: {payload.projectName}, Client: {payload.clientName}")
 
         # ۳. درج تایم انری در دیتابیس
         sql = text(f"""
             INSERT INTO {schema}.time_entries 
-            (id, user_id, project_id, project_name, client_name, start_time, end_time, duration, is_manual, approval_status, synced_at)
-            VALUES (:id, :user_id, :project_id, :project_name, :client_name, :start_time, :end_time, :duration, TRUE, :approval_status, NOW())
+            (id, user_id, project_id, project_name, client_name, start_time, end_time, duration, note, is_manual, approval_status, synced_at)
+            VALUES (:id, :user_id, :project_id, :project_name, :client_name, :start_time, :end_time, :duration, :note, TRUE, :approval_status, NOW())
         """)
         
         db.execute(sql, {
@@ -868,6 +852,7 @@ def create_manual_entry(payload: ManualEntryRequest, db: Session = Depends(get_d
             "client_name": payload.clientName,
             "start_time": payload.startTime,
             "end_time": payload.endTime,
+            "note": payload.note,
             "duration": payload.duration,
             "approval_status": approval_status
         })
@@ -1049,10 +1034,10 @@ def approve_time_entry(payload: ApprovalActionRequest, db: Session = Depends(get
         """)
         
         # 🔍 اگر خواستید متون کوئری را در کنسول ببینید، این پرینت‌ها را هم فعال کنید:
-        print("🔍 --- SQL QUERY ---")
-        print(sql)
-        print("📦 --- PARAMS ---")
-        print(params)
+        #print("🔍 --- SQL QUERY ---")
+        #print(sql)
+        #print("📦 --- PARAMS ---")
+        #print(params)
 
         db.execute(sql, params)
 
@@ -1115,33 +1100,6 @@ def list_users(
         print("🔴 ERROR IN list_users:", str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/users/create")
-def create_user(payload: CreateUserRequest, db: Session = Depends(get_db)):
-    schema = payload.tenantSchema
-    user_id = f"usr_{uuid4().hex[:12]}"
-    
-    try:
-        ensure_tenant_tables(schema, db)
-        
-        sql = text(f"""
-            INSERT INTO {schema}.users (id, full_name, email, role, include_in_reports)
-            VALUES (:id, :full_name, :email, :role, :include_in_reports)
-        """)
-        
-        db.execute(sql, {
-            "id": user_id,
-            "full_name": payload.fullName,
-            "email": payload.email,
-            "role": payload.role,
-            "include_in_reports": payload.includeInReports
-        })
-        db.commit()
-        
-        return {"status": "success", "userId": user_id, "message": "User created successfully."}
-    except Exception as e:
-        db.rollback()
-        print("🔴 ERROR IN CREATE USER:", str(e))
-        raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/projects/assign")
 def assign_project(data: AssignProjectRequest, db: Session = Depends(get_db)):
@@ -1174,9 +1132,9 @@ def get_assigned_projects(
         if isAdmin:
             query = text(f"SELECT id, name, description, is_active FROM {tenantSchema}.projects WHERE is_active = true;")
             result = db.execute(query).fetchall()
-            print(f"DEBUG ---> SQL Query: {query}")
+            #print(f"DEBUG ---> SQL Query: {query}")
             params = {"user_id": userId}
-            print(f"DEBUG ---> SQL Params: {params}")
+            #print(f"DEBUG ---> SQL Params: {params}")
         else:
             query = text(f"""
                 SELECT p.id, p.name, p.description, p.is_active FROM {tenantSchema}.projects p
@@ -1184,9 +1142,9 @@ def get_assigned_projects(
                 WHERE up.user_id = :user_id
                 AND p.is_active = true;
             """)
-            print(f"DEBUG ---> SQL Query: {query}")
+            #print(f"DEBUG ---> SQL Query: {query}")
             params = {"user_id": userId}
-            print(f"DEBUG ---> SQL Params: {params}")
+            #print(f"DEBUG ---> SQL Params: {params}")
             result = db.execute(query, params).fetchall()
             
         projects_list = [{
