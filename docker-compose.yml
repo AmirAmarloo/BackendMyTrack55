@@ -1,36 +1,106 @@
 services:
   db:
-      image: postgres:15-alpine
-      container_name: timetracking-db
-      restart: unless-stopped
-      ports:
-        - "5433:5432"
-      environment:
-        POSTGRES_USER: ${POSTGRES_USER}
-        POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-        POSTGRES_DB: ${POSTGRES_DB}
-      volumes:
-        - postgres_data:/var/lib/postgresql/data
-      healthcheck:
-        test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
-        interval: 10s
-        timeout: 5s
-        retries: 5
+    image: postgres:15-alpine
+    container_name: timetracking-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      TZ: Europe/Berlin
+      PGTZ: Europe/Berlin
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   backend:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     image: timetracking-backend
     container_name: my-tracker-app
     restart: unless-stopped
-    ports:
-      - "0.0.0.0:8000:8000"
-    expose:
-      - "8000"
     env_file:
       - .env
+    environment:
+      TZ: Europe/Berlin
+    expose:
+      - "8000"
+    # در تست لوکال اگر نیاز به دسترسی مستقیم از مرورگر/پستمن دارید می‌توانید خط زیر را فعال کنید:
+    ports:
+      - "0.0.0.0:8000:8000"
     depends_on:
       db:
         condition: service_healthy
+    networks:
+      - internal_net
+      - app_net
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  db_backup:
+    image: postgres:15-alpine
+    container_name: timetracking-db-backup
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGPORT: 5432
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
+      TZ: Europe/Berlin
+    volumes:
+      - ./backups/postgres:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal_net
+    entrypoint: >
+      /bin/sh -c '
+      while true; do
+        NOW_HOUR=$(date +%H)
+        NOW_MIN=$(date +%M)
+        if [ "$NOW_HOUR" = "02" ] && [ "$NOW_MIN" = "30" ]; then
+          TS=$(date +%Y-%m-%d_%H-%M)
+          FILE="/backups/pg_backup_${TS}.sql.gz"
+          pg_dump --no-owner --no-privileges | gzip > "$FILE"
+          if [ $? -eq 0 ] && [ -s "$FILE" ]; then
+            find /backups -name "pg_backup_*.sql.gz" -type f -mtime +14 -delete
+          else
+            rm -f "$FILE"
+          fi
+          sleep 65
+        fi
+        sleep 20
+      done
+      '
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
 
 volumes:
   postgres_data:
+
+networks:
+  internal_net:
+    internal: true
+  app_net:
+    driver: bridge

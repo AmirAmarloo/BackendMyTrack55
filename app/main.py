@@ -576,6 +576,29 @@ def sync_time_entries(payload: SyncPayload, db: Session = Depends(get_db)):
         print("ERROR IN SYNC:", str(e))
         raise HTTPException(status_code=500, detail=str(e))
     
+@app.post("/clients/create")
+def create_client(data: ClientCreate, db: Session = Depends(get_db)):
+    try:
+        client_id = str(uuid.uuid4())
+        query = text(f"""
+            INSERT INTO {data.tenantSchema}.clients (id, name, email, phone, address, tax_id)
+            VALUES (:id, :name, :email, :phone, :address, :tax_id)
+        """)
+        db.execute(query, {
+            "id": client_id,
+            "name": data.name.strip(),
+            "email": data.email,
+            "phone": data.phone,
+            "address": data.address,
+            "tax_id": data.taxId
+        })
+        db.commit()
+        return {"status": "success", "clientId": client_id, "message": "Client created successfully"}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to create client: {str(e)}")
+
+
 @app.get("/projects/list")
 def get_clients_and_projects(tenantSchema: str, db: Session = Depends(get_db)):
     try:
@@ -1743,3 +1766,7 @@ def update_user_by_admin(user_id: str, payload: UpdateUserAdminRequest, db: Sess
         db.rollback()
         print("🔴 ERROR IN UPDATE USER:", str(e))
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/health", tags=["health"])
+async def health_check():
+    return {"status": "ok"}
