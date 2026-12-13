@@ -429,7 +429,7 @@ def activate_token(payload: ActivationPayload, db: Session = Depends(get_db)):
 
         # ۱. استخراج user_id و company_id از روی توکن معتبر
         token_row = db.execute(text("""
-            SELECT cu.user_id, cu.company_id, cu.role 
+            SELECT cu.user_id, cu.company_id, cu.role, c.name as company_name 
             FROM timetracker.activation_tokens t
             JOIN timetracker.company_users cu ON t.company_user_id = cu.id
             JOIN timetracker.companies c ON cu.company_id = c.id
@@ -442,6 +442,7 @@ def activate_token(payload: ActivationPayload, db: Session = Depends(get_db)):
         user_id = token_row[0]
         comp_id = token_row[1]
         user_role = token_row[2] or "employee"
+        company_name = token_row[3] or None
         schema_name = f"tenant_{str(comp_id).replace('-', '_')}"
 
         # هش کردن پسورد با bcrypt
@@ -475,7 +476,8 @@ def activate_token(payload: ActivationPayload, db: Session = Depends(get_db)):
             "message": "Account activated successfully.",
             "userId": str(user_id),
             "tenantSchema": schema_name,
-            "role": user_role
+            "role": user_role,
+            "companyName": company_name
         }
 
     except HTTPException as he:
@@ -496,7 +498,7 @@ def sync_time_entries(payload: SyncPayload, db: Session = Depends(get_db)):
         insert_entry_sql = text(f"""
             INSERT INTO {schema}.time_entries 
             (id, user_id, project_id, project_name, client_name, start_time, end_time, duration, note, approval_status, synced_at)
-            VALUES (:id, :user_id, :project_id, :project_name, :client_name, :start_time, :end_time, :note, 'pending', :NOW())
+            VALUES (:id, :user_id, :project_id, :project_name, :client_name, :start_time, :end_time, :duration, :note, 'pending', NOW())
             ON CONFLICT (id) DO UPDATE 
             SET end_time = EXCLUDED.end_time, 
                 duration = EXCLUDED.duration,
@@ -1284,7 +1286,7 @@ def register_company(payload: CompanyRegistrationRequest, db: Session = Depends(
         """), {
             "id": admin_user_id,
             "comp_id": company_id,
-            "user_id": admin_user_id
+            "user_id": admin_user_id,
         })
 
         # ۴. ایجاد اسکیمای اختصاصی تننت و جدول‌های آن
@@ -1310,6 +1312,7 @@ def register_company(payload: CompanyRegistrationRequest, db: Session = Depends(
             "adminId": str(admin_user_id),
             "tenantSchema": schema_name,
             "role": "admin",
+            "companyName": payload.companyName.strip(),
             "message": "Company and Admin registered successfully."
         }
 
@@ -1336,6 +1339,7 @@ def login(payload: LoginPayload, db: Session = Depends(get_db)):
             raise HTTPException(status_code=401, detail="Invalid email or password.")
 
         user_id = user_row[0]
+
         role = user_row[2]
         stored_password_hash = user_row[3]
         is_active = user_row[4] # 👈 مقدار فیلتر فعال/غیرفعال بودن
@@ -1358,7 +1362,7 @@ def login(payload: LoginPayload, db: Session = Depends(get_db)):
 
         # ۳. پیدا کردن شرکت و نام اسکیما مرتبط با این کاربر (تبدیل user_id به رشته برای جلوگیری از خطای UUID)
         comp_row = db.execute(text("""
-            SELECT c.id FROM timetracker.company_users cu
+            SELECT c.id, c.name FROM timetracker.company_users cu
             JOIN timetracker.companies c ON cu.company_id = c.id
             WHERE cu.user_id = :user_id
         """), {"user_id": str(user_id)}).fetchone()
@@ -1367,6 +1371,7 @@ def login(payload: LoginPayload, db: Session = Depends(get_db)):
             raise HTTPException(status_code=403, detail="User is not assigned to any company.")
 
         comp_id = comp_row[0]
+        company_name = comp_row[1]
         schema_name = f"tenant_{str(comp_id).replace('-', '_')}"
 
         # ۴. بازگرداندن اطلاعات مورد نیاز برای فرانت‌اند
@@ -1375,7 +1380,8 @@ def login(payload: LoginPayload, db: Session = Depends(get_db)):
             "userId": str(user_id),
             "role": role,
             "tenantSchema": schema_name,
-            "companyId": str(comp_id)
+            "companyId": str(comp_id),
+            "companyName": company_name
         }
 
     except HTTPException as he:
@@ -1770,3 +1776,17 @@ def update_user_by_admin(user_id: str, payload: UpdateUserAdminRequest, db: Sess
 @app.get("/health", tags=["health"])
 async def health_check():
     return {"status": "ok"}
+
+@app.get("/auth/company-info")
+def get_company_info(tenantSchema: str, db: Session = Depends(get_db)):
+    try:
+        comp_id = tenantSchema.replace("tenant_", "").replace("_", "-")
+        row = db.execute(
+            text("SELECT name FROM timetracker.companies WHERE id = :comp_id"),
+            {"comp_id": comp_id}
+        ).fetchone()
+        if not row:
+            return {"companyName": None}
+        return {"companyName": row[0]}
+    except Exception as e:
+        return {"companyName": None}
