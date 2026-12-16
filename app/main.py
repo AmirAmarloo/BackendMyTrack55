@@ -27,6 +27,22 @@ logger = logging.getLogger("uvicorn")
 
 app = FastAPI(title="Time Tracker API")
 
+
+import os
+from fastapi.middleware.cors import CORSMiddleware
+
+raw_origins = os.getenv("CORS_ORIGINS", "")
+origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
 from app.database import get_db
 
 
@@ -36,7 +52,7 @@ class ActivationRequest(BaseModel):
     token: str
 
 class BreakItem(BaseModel):
-    id: str
+    id: Optional[str] = None
     startTime: int = Field(..., alias="startTime")
     endTime: Optional[int] = Field(None, alias="endTime")
     duration: Optional[int] = 0
@@ -53,14 +69,18 @@ class TimeEntryItem(BaseModel):
     endTime: Optional[int] = Field(None, alias="endTime")
     duration: Optional[int] = 0
     userId: Optional[str] = Field(None, alias="userId")
+    note: Optional[str] = ""
+    totalBreakDuration: Optional[int] = Field(0, alias="totalBreakDuration")
     breaks: Optional[List[BreakItem]] = []
 
     class Config:
         populate_by_name = True
 
 
+
 class SyncPayload(BaseModel):
     tenantSchema: str = Field(..., alias="tenantSchema")
+    userId: Optional[str] = Field(None, alias="userId")
     entries: List[TimeEntryItem]
 
     class Config:
@@ -120,7 +140,7 @@ class ManualEntryRequest(BaseModel):
 
 
 class AssignProjectRequest(BaseModel):
-    tenantSchema: str
+    tenantSchema: str = Field(..., alias="tenantSchema")
     userId: str
     projectId: str
 
@@ -150,26 +170,6 @@ class ReportStatusPayload(BaseModel):
     includeInReports: bool
     tenantSchema: str
 
-class TimeEntrySyncItem(BaseModel):
-    id: str
-    projectId: str
-    projectName: str
-    clientName: Optional[str] = ""
-    startTime: int
-    endTime: Optional[int] = None
-    duration: int
-    note: Optional[str] = ""
-
-class SyncPayload(BaseModel):
-    tenantSchema: str
-    userId: str
-    entries: List[TimeEntrySyncItem]
-
-class BreakItem(BaseModel):
-    id: Optional[str] = None
-    startTime: int
-    endTime: Optional[int] = None
-    duration: Optional[int] = 0
 
 # به‌روزرسانی مدل ورودی برای ثبت دستی یا سنکرون
 class TimeEntryPayloadItem(BaseModel):
@@ -213,7 +213,22 @@ class UpdateUserAdminRequest(BaseModel):
 
 # ---------------------------- Database Tables Setup -------------------------------
 
+
+import re
+
+SCHEMA_NAME_PATTERN = re.compile(r"^tenant_[a-zA-Z0-9_]+$")
+
+def validate_tenant_schema(schema_name: str) -> str:
+    if not schema_name or not SCHEMA_NAME_PATTERN.match(schema_name):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid tenantSchema format."
+        )
+    return schema_name
+
+
 def ensure_tenant_tables(schema_name: str, db: Session):
+    schema_name = validate_tenant_schema(schema_name)
     db.execute(text(f"CREATE SCHEMA IF NOT EXISTS {schema_name};"))
     
     init_sql = text(f"""
@@ -676,15 +691,16 @@ def get_daily_compliance_summary(tenantSchema: str, user_id: str, target_date: s
     try:
         query = text(f"""
             SELECT 
-                COALESCE(SUM(duration), 0) as total_work,
-                0 as total_break
-            FROM {tenantSchema}.time_entries
-            WHERE user_id = :user_id 
-              AND DATE(TO_TIMESTAMP(start_time / 1000)) = :target_date
+                COALESCE(SUM(te.duration), 0) AS total_work,
+                COALESCE(SUM(b.duration), 0) AS total_break
+            FROM {tenantSchema}.time_entries te
+            LEFT JOIN {tenantSchema}.breaks b ON b.time_entry_id = te.id
+            WHERE te.user_id = :user_id 
+              AND DATE(TO_TIMESTAMP(te.start_time / 1000.0)) = :target_date
         """)
         row = db.execute(query, {"user_id": user_id, "target_date": target_date}).fetchone()
-        total_work = row.total_work if row else 0
-        total_break = row.total_break if row else 0
+        total_work = int(row.total_work) if row and row.total_work is not None else 0
+        total_break = int(row.total_break) if row and row.total_break is not None else 0
         compliance = calculate_arbzg_compliance(total_work, total_break)
 
         return {
@@ -916,15 +932,16 @@ def create_manual_entry(payload: ManualEntryRequest, db: Session = Depends(get_d
 @app.get("/admin/users-list")
 def get_tenant_users(tenantSchema: str, db: Session = Depends(get_db)):
     try:
+        schema_name = validate_tenant_schema(tenantSchema)
         query = text(f"""
-            SELECT id, display_name, email, role, COALESCE(include_in_reports, TRUE) as include_in_reports 
-            FROM {tenantSchema}.users
+            SELECT id, full_name, email, role, COALESCE(include_in_reports, TRUE) as include_in_reports 
+            FROM {schema_name}.users
         """)
         users = db.execute(query).fetchall()
         return [
             {
                 "id": u.id,
-                "displayName": u.display_name,
+                "displayName": u.full_name,
                 "email": u.email,
                 "role": u.role,
                 "includeInReports": bool(u.include_in_reports)
@@ -937,13 +954,14 @@ def get_tenant_users(tenantSchema: str, db: Session = Depends(get_db)):
 @app.get("/time-entries/pending")
 def get_pending_entries(tenantSchema: str, db: Session = Depends(get_db)):
     try:
+        schema_name = validate_tenant_schema(tenantSchema)
         sql = text(f"""
             SELECT 
                 ti.id, 
                 user_id, 
                 project_id, 
-                project_name, 
-                client_name, 
+                p.name AS project_name, 
+                c.name AS client_name, 
                 start_time, 
                 end_time, 
                 duration, 
@@ -951,8 +969,10 @@ def get_pending_entries(tenantSchema: str, db: Session = Depends(get_db)):
                 is_manual, 
                 approval_status,
                 u.full_name AS user_name
-            FROM {tenantSchema}.time_entries ti
-            JOIN {tenantSchema}.users u ON ti.user_id = u.id
+            FROM {schema_name}.time_entries ti
+            JOIN {schema_name}.users u ON ti.user_id = u.id
+            JOIN {schema_name}.projects p ON ti.project_id = p.id
+            JOIN {schema_name}.clients c ON p.client_id = c.id
             WHERE approval_status = 'pending'
             ORDER BY created_at DESC
         """)
@@ -996,7 +1016,7 @@ class ApprovalActionRequest(BaseModel):
 
 @app.post("/time-entries/approve")
 def approve_time_entry(payload: ApprovalActionRequest, db: Session = Depends(get_db)):
-    schema = payload.tenantSchema
+    schema = validate_tenant_schema(payload.tenantSchema)
     try:
         # ۱. اول رکورد قبلی را می‌خوانیم تا user_id و اطلاعات قبلی را داشته باشیم
         existing_entry = db.execute(text(f"""
@@ -1393,11 +1413,13 @@ def login(payload: LoginPayload, db: Session = Depends(get_db)):
 
 @app.get("/admin/user-projects/{user_id}")
 def get_user_assigned_projects(tenantSchema: str, user_id: str, db: Session = Depends(get_db)):
+    schema = validate_tenant_schema(tenantSchema)
+
     try:
         query = text(f"""
-            SELECT p.id, p.project_name, p.client_name
-            FROM {tenantSchema}.user_projects up
-            JOIN {tenantSchema}.projects p ON up.project_id = p.id
+            SELECT p.id, p.name AS project_name, c.name AS client_name
+            FROM {schema}.user_projects up
+            JOIN {schema}.projects p ON up.project_id = p.id
             WHERE up.user_id = :user_id
         """)
         projects = db.execute(query, {"user_id": user_id}).fetchall()
@@ -1416,12 +1438,13 @@ def get_user_assigned_projects(tenantSchema: str, user_id: str, db: Session = De
 @app.post("/time-entries/sync-batch")
 def sync_time_entries_batch(payload: SyncPayload, db: Session = Depends(get_db)):
     try:
+        schema = validate_tenant_schema(payload.tenantSchema)
         synced_count = 0
         conflicts = []
 
         for entry in payload.entries:
             # بررسی اینکه آیا این رکورد قبلاً با این id در سرور ثبت شده است یا خیر
-            check_sql = text(f"SELECT id, approval_status FROM {payload.tenantSchema}.time_entries WHERE id = :id")
+            check_sql = text(f"SELECT id, approval_status FROM {schema}.time_entries WHERE id = :id")
             existing = db.execute(check_sql, {"id": entry.id}).fetchone()
 
             if existing:
@@ -1432,7 +1455,7 @@ def sync_time_entries_batch(payload: SyncPayload, db: Session = Depends(get_db))
                 else:
                     # آپدیت رکورد موجود اگر هنوز در حالت pending است
                     update_sql = text(f"""
-                        UPDATE {payload.tenantSchema}.time_entries 
+                        UPDATE {schema}.time_entries 
                         SET start_time = :start_time, end_time = :end_time, duration = :duration, note = :note
                         WHERE id = :id
                     """)
@@ -1446,7 +1469,7 @@ def sync_time_entries_batch(payload: SyncPayload, db: Session = Depends(get_db))
             else:
                 # درج رکورد جدید (Upsert / Insert)
                 insert_sql = text(f"""
-                    INSERT INTO {payload.tenantSchema}.time_entries 
+                    INSERT INTO {schema}.time_entries 
                     (id, user_id, project_id, project_name, client_name, start_time, end_time, duration, note, approval_status, synced_at)
                     VALUES (:id, :user_id, :project_id, :project_name, :client_name, :start_time, :end_time, :duration, :note, 'pending', NOW())
                 """)
@@ -1472,11 +1495,12 @@ def sync_time_entries_batch(payload: SyncPayload, db: Session = Depends(get_db))
 
 @app.get("/admin/export-datev")
 def export_datev_report(tenantSchema: str, year: int, month: int, db: Session = Depends(get_db)):
+    schema = validate_tenant_schema(tenantSchema)
     try:
         # استخراج رکوردهای تاییدشده‌ی ماه مورد نظر
         sql = text(f"""
             SELECT te.user_id, te.project_name, te.duration, te.start_time, te.note, te.approval_status
-            FROM {tenantSchema}.time_entries te
+            FROM {schema}.time_entries te
             WHERE EXTRACT(YEAR FROM TO_TIMESTAMP(te.start_time / 1000.0)) = :year
               AND EXTRACT(MONTH FROM TO_TIMESTAMP(te.start_time / 1000.0)) = :month
               AND te.approval_status = 'approved'
@@ -1519,13 +1543,14 @@ def export_datev_report(tenantSchema: str, year: int, month: int, db: Session = 
 @app.get("/admin/compliance-reminders")
 def check_admin_reminders(tenantSchema: str, db: Session = Depends(get_db)):
     try:
+        schema = validate_tenant_schema(tenantSchema)
         current_day = datetime.now().day
         
         # اگر در ۵ روز پایانی ماه باشیم، رکوردهای پندینگ را چک می‌کنیم
         if current_day >= 25:
             sql = text(f"""
                 SELECT COUNT(*) as pending_count 
-                FROM {tenantSchema}.time_entries 
+                FROM {schema}.time_entries 
                 WHERE approval_status = 'pending'
             """)
             result = db.execute(sql).fetchone()
@@ -1544,8 +1569,9 @@ def check_admin_reminders(tenantSchema: str, db: Session = Depends(get_db)):
 @app.put("/projects/update")
 def update_project(payload: ProjectUpdateRequest, db: Session = Depends(get_db)):
     try:
+        schema = validate_tenant_schema(payload.tenantSchema)
         query = text(f"""
-            UPDATE {payload.tenantSchema}.projects
+            UPDATE {schema}.projects
             SET name = :name, 
                 description = :description, 
                 is_active = :is_active
@@ -1584,6 +1610,8 @@ def update_project(payload: ProjectUpdateRequest, db: Session = Depends(get_db))
 
 @app.get("/reports/by-project")
 def get_report_by_project(tenantSchema: str, year: int, month: int, db: Session = Depends(get_db)):
+    schema = validate_tenant_schema(tenantSchema)
+
     try:
         import calendar
         from datetime import datetime
@@ -1603,8 +1631,8 @@ def get_report_by_project(tenantSchema: str, year: int, month: int, db: Session 
                         COALESCE(SUM(t.duration), 0) AS total_minutes,
                         COUNT(t.id) AS total_entries,
                         MAX(t.client_name) AS client_name
-                    FROM {tenantSchema}.projects p
-                    LEFT JOIN {tenantSchema}.time_entries t ON p.id = t.project_id 
+                    FROM {schema}.projects p
+                    LEFT JOIN {schema}.time_entries t ON p.id = t.project_id 
                         AND t.start_time >= :start_ts AND t.start_time <= :end_ts
                     GROUP BY p.id, p.name, p.is_active, t.client_name
                     ORDER BY t.client_name, total_minutes DESC
@@ -1631,11 +1659,11 @@ def get_report_by_project(tenantSchema: str, year: int, month: int, db: Session 
 @app.put("/admin/absences/approval")
 def update_absence_approval(payload: dict, db: Session = Depends(get_db)):
     try:
-        tenant_schema = payload.get("tenantSchema")
+        schema = validate_tenant_schema(payload.get("tenantSchema"))
         absence_id = payload.get("absenceId")
         status = payload.get("status") # 'approved' یا 'rejected'
         
-        if not tenant_schema or not absence_id or not status:
+        if not schema or not absence_id or not status:
             raise HTTPException(status_code=400, detail="Missing required fields")
             
         # تبدیل استتوس متنی به بولین برای فیلد is_approved
@@ -1643,7 +1671,7 @@ def update_absence_approval(payload: dict, db: Session = Depends(get_db)):
         
         # آپدیت رکورد در جدول absences در اسکیما مربوط به تننت
         query = text(f"""
-            UPDATE {tenant_schema}.absences 
+            UPDATE {schema}.absences 
             SET is_approved = :is_approved
             WHERE id = :absence_id
         """)
@@ -1662,14 +1690,19 @@ def update_absence_approval(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=str(e))
         
 @app.get("/time/list")
-def get_time_entries(tenantSchema: str, userId: Optional[str] = None, date: Optional[str] = None, db: Session = Depends(get_db)):
+def get_time_entries(
+    tenantSchema: str = Query(..., alias="tenantSchema"),
+    userId: Optional[str] = None,
+    date: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
     try:
-        ensure_tenant_tables(tenantSchema, db)
-        
+        schema = validate_tenant_schema(tenantSchema)
+        ensure_tenant_tables(schema, db)
         query_str = f"""
             SELECT id, user_id, project_id, project_name, client_name, 
                    start_time, end_time, duration, note, approval_status, is_manual
-            FROM {tenantSchema}.time_entries
+            FROM {schema}.time_entries
             WHERE 1=1
         """
         params = {}
@@ -1709,7 +1742,7 @@ def get_time_entries(tenantSchema: str, userId: Optional[str] = None, date: Opti
 
 @app.post("/users/status")
 def update_user_status(payload: UserStatusRequest, db: Session = Depends(get_db)):
-    schema = payload.tenantSchema
+    schema = validate_tenant_schema(payload.tenantSchema)
     try:
         # آپدیت وضعیت is_active در جدول users
         sql = text(f"""
@@ -1743,6 +1776,7 @@ def update_user_status(payload: UserStatusRequest, db: Session = Depends(get_db)
 @app.put("/admin/users/{user_id}")
 def update_user_by_admin(user_id: str, payload: UpdateUserAdminRequest, db: Session = Depends(get_db)):
     try:
+        schema = validate_tenant_schema(payload.tenantSchema)
         # ۱. آپدیت اطلاعات اصلی کاربر در جدول مرکزی timetracker.users (شامل نام، ایمیل و is_active)
         db.execute(text("""
             UPDATE timetracker.users
@@ -1758,7 +1792,7 @@ def update_user_by_admin(user_id: str, payload: UpdateUserAdminRequest, db: Sess
         # ۲. آپدیت وضعیت گزارش‌گیری در جدول اسکیما تننت (در صورت وجود جدول مربوطه)
         # اگر جدول users در اسکیما تننت هم فیلد include_in_reports دارد:
         db.execute(text(f"""
-            UPDATE {payload.tenantSchema}.users
+            UPDATE {schema}.users
             SET include_in_reports = :include_reports
             WHERE id = :user_id
         """), {
@@ -1780,7 +1814,8 @@ async def health_check():
 @app.get("/auth/company-info")
 def get_company_info(tenantSchema: str, db: Session = Depends(get_db)):
     try:
-        comp_id = tenantSchema.replace("tenant_", "").replace("_", "-")
+        schema = validate_tenant_schema(tenantSchema)
+        comp_id = schema.replace("tenant_", "").replace("_", "-")
         row = db.execute(
             text("SELECT name FROM timetracker.companies WHERE id = :comp_id"),
             {"comp_id": comp_id}
