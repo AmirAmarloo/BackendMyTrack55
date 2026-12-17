@@ -786,37 +786,73 @@ def list_absences(
         print("🔴 ERROR IN list_absences:", str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
-
-
 @app.get("/admin/monthly-report")
 def get_monthly_audit_report(tenantSchema: str, year: int, month: int, db: Session = Depends(get_db)):
+    schema = validate_tenant_schema(tenantSchema)
     try:
-        # دریافت تمام رکوردهای ماه همراه با وضعیت تایید
         query_entries = text(f"""
-            SELECT e.user_id, e.client_name, e.project_name, e.duration, e.start_time, e.approval_status, COALESCE(u.include_in_reports, TRUE) as include_in_reports
-            FROM {tenantSchema}.time_entries e
-            LEFT JOIN {tenantSchema}.users u ON e.user_id::text = u.id::text
+            SELECT
+                e.id,
+                e.user_id,
+                COALESCE(NULLIF(TRIM(u.full_name), ''), e.user_id::text) AS employee_name,
+                COALESCE(
+                    NULLIF(TRIM(c.name), ''),
+                    NULLIF(NULLIF(TRIM(e.client_name), ''), 'Company'),
+                    '-'
+                ) AS client_name,
+                COALESCE(NULLIF(TRIM(e.project_name), ''), p.name, '-') AS project_name,
+                e.duration,
+                e.start_time,
+                e.end_time,
+                e.note,
+                e.approval_status,
+                COALESCE(u.include_in_reports, TRUE) AS include_in_reports
+            FROM {schema}.time_entries e
+            LEFT JOIN {schema}.users u
+                ON e.user_id::text = u.id::text
+            LEFT JOIN {schema}.projects p
+                ON (
+                    (to_jsonb(e)->>'project_id' IS NOT NULL AND to_jsonb(e)->>'project_id' = p.id::text)
+                    OR (to_jsonb(e)->>'projectId' IS NOT NULL AND to_jsonb(e)->>'projectId' = p.id::text)
+                    OR LOWER(TRIM(e.project_name)) = LOWER(TRIM(p.name))
+                )
+            LEFT JOIN {schema}.clients c
+                ON p.client_id = c.id
             WHERE EXTRACT(YEAR FROM TIMESTAMP 'epoch' + e.start_time * INTERVAL '1 millisecond') = :year
               AND EXTRACT(MONTH FROM TIMESTAMP 'epoch' + e.start_time * INTERVAL '1 millisecond') = :month
-              --AND COALESCE(u.include_in_reports, TRUE) = TRUE
-        """)        
+            ORDER BY e.start_time ASC
+        """)
         entries = db.execute(query_entries, {"year": year, "month": month}).fetchall()
-        
+
         query_absences = text(f"""
-            SELECT user_id, absence_type, start_date, end_date, is_approved
-            FROM {tenantSchema}.absences
-            WHERE (EXTRACT(YEAR FROM start_date) = :year AND EXTRACT(MONTH FROM start_date) = :month)
-               OR (EXTRACT(YEAR FROM end_date) = :year AND EXTRACT(MONTH FROM end_date) = :month)
+            SELECT
+                a.id,
+                a.user_id,
+                COALESCE(NULLIF(TRIM(u.full_name), ''), a.user_id::text) AS employee_name,
+                a.absence_type,
+                a.start_date,
+                a.end_date,
+                a.is_approved
+            FROM {schema}.absences a
+            LEFT JOIN {schema}.users u
+                ON a.user_id::text = u.id::text
+            WHERE (EXTRACT(YEAR FROM a.start_date) = :year AND EXTRACT(MONTH FROM a.start_date) = :month)
+               OR (EXTRACT(YEAR FROM a.end_date) = :year AND EXTRACT(MONTH FROM a.end_date) = :month)
+            ORDER BY a.start_date ASC
         """)
         absences = db.execute(query_absences, {"year": year, "month": month}).fetchall()
-        
+
         formatted_entries = [{
+            "id": str(e.id) if hasattr(e, "id") and e.id is not None else None,
             "userId": e.user_id,
-            "clientName": e.client_name,
+            "employeeName": e.employee_name,
+            "clientName": e.client_name or "-",
             "projectName": e.project_name,
             "durationMinutes": e.duration,
             "breakMinutes": 0,
             "startTime": str(e.start_time),
+            "endTime": str(e.end_time) if hasattr(e, "end_time") and e.end_time is not None else None,
+            "note": e.note if hasattr(e, "note") and e.note is not None else "",
             "approvalStatus": e.approval_status or "pending",
             "includeInReports": bool(e.include_in_reports)
         } for e in entries]
@@ -828,7 +864,9 @@ def get_monthly_audit_report(tenantSchema: str, year: int, month: int, db: Sessi
             "absencesCount": len(absences),
             "entries": formatted_entries,
             "absences": [{
-                "userId": a.user_id if hasattr(a, 'user_id') else 'usr_default',
+                "id": str(a.id) if hasattr(a, "id") and a.id is not None else None,
+                "userId": a.user_id if hasattr(a, "user_id") else "usr_default",
+                "employeeName": a.employee_name if hasattr(a, "employee_name") else (a.user_id or "usr_default"),
                 "absenceType": a.absence_type,
                 "startDate": str(a.start_date),
                 "endDate": str(a.end_date),
@@ -837,7 +875,6 @@ def get_monthly_audit_report(tenantSchema: str, year: int, month: int, db: Sessi
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate monthly report: {str(e)}")
-
 
 
 @app.post("/time-entries/manual")
@@ -1497,41 +1534,51 @@ def sync_time_entries_batch(payload: SyncPayload, db: Session = Depends(get_db))
 def export_datev_report(tenantSchema: str, year: int, month: int, db: Session = Depends(get_db)):
     schema = validate_tenant_schema(tenantSchema)
     try:
-        # استخراج رکوردهای تاییدشده‌ی ماه مورد نظر
         sql = text(f"""
-            SELECT te.user_id, te.project_name, te.duration, te.start_time, te.note, te.approval_status
+            SELECT
+                te.user_id,
+                COALESCE(u.full_name, te.user_id::text) AS employee_name,
+                te.project_name,
+                te.duration,
+                te.start_time,
+                te.note,
+                te.approval_status
             FROM {schema}.time_entries te
+            LEFT JOIN {schema}.users u ON te.user_id::text = u.id::text
             WHERE EXTRACT(YEAR FROM TO_TIMESTAMP(te.start_time / 1000.0)) = :year
               AND EXTRACT(MONTH FROM TO_TIMESTAMP(te.start_time / 1000.0)) = :month
               AND te.approval_status = 'approved'
+            ORDER BY te.start_time ASC
         """)
         entries = db.execute(sql, {"year": year, "month": month}).fetchall()
 
-        # ساخت فایل CSV در حافظه (In-Memory Buffer)
         output = io.StringIO()
-        writer = csv.writer(output, delimiter=';') # استاندارد آلمان معمولاً با کاما (;) کار می‌کند
-        
-        # هدرهای استاندارد برای گزارش ساعت کارکرد
-        writer.writerow(["UserID", "Project", "Date", "Hours", "Note", "Status"])
+        output.write("\ufeffsep=;\r\n")
+        writer = csv.writer(output, delimiter=';', lineterminator='\r\n', quoting=csv.QUOTE_MINIMAL)
+
+        writer.writerow(["Employee", "UserID", "Project", "Date", "Hours", "Note", "Status"])
 
         for row in entries:
             date_str = datetime.fromtimestamp(row.start_time / 1000.0).strftime('%d.%m.%Y')
-            hours_val = round(row.duration / 60, 2) # تبدیل دقیقه به ساعت اعشاری
+            hours_val = round((row.duration or 0) / 60, 2)
+            hours_de = f"{hours_val:.2f}".replace('.', ',')
+            clean_note = (row.note or "").replace("\r", " ").replace("\n", " ")
+
             writer.writerow([
+                row.employee_name,
                 row.user_id,
                 row.project_name,
                 date_str,
-                str(hours_val).replace('.', ','), # استاندارد عدد اعشاری در آلمان با کاما است
-                row.note or "",
+                hours_de,
+                clean_note,
                 row.approval_status
             ])
 
-        output.seek(0)
-        
-        # بازگرداندن فایل به صورت استریم برای دانلود
+        csv_payload = output.getvalue()
+
         response = StreamingResponse(
-            iter([output.getvalue()]),
-            media_type="text/csv"
+            iter([csv_payload]),
+            media_type="text/csv; charset=utf-8"
         )
         response.headers["Content-Disposition"] = f"attachment; filename=DATEV_Report_{year}_{month:02d}.csv"
         return response
